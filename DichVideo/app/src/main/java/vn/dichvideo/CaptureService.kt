@@ -25,6 +25,7 @@ class CaptureService : Service() {
     companion object {
         @Volatile var showSub = true
         @Volatile var speak = true
+        @Volatile var japanese = false
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -35,10 +36,9 @@ class CaptureService : Service() {
     private var started = false
     private var pending = 0
     private var lastId = 0
-    private val translator = Translation.getClient(
-        TranslatorOptions.Builder()
-            .setSourceLanguage(TranslateLanguage.ENGLISH)
-            .setTargetLanguage(TranslateLanguage.VIETNAMESE).build())
+    private lateinit var translator: Translator
+    private var ja = false
+    @Volatile private var seq = 0
     private val attrs = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
@@ -64,12 +64,16 @@ class CaptureService : Service() {
             override fun onStop() = stopSelf()
         }, ui)
 
+        ja = japanese
+        translator = Translation.getClient(TranslatorOptions.Builder()
+            .setSourceLanguage(if (ja) TranslateLanguage.JAPANESE else TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.VIETNAMESE).build())
         addOverlay()
         setupTts()
         show("Đang tải gói dịch…")
         translator.downloadModelIfNeeded()
             .addOnSuccessListener {
-                StorageService.unpack(this, "model-en", "model",
+                StorageService.unpack(this, if (ja) "model-ja" else "model-en", if (ja) "model-ja" else "model",
                     { model: Model -> listen(model) },
                     { e -> show("Lỗi mô hình: ${e.message}") })
             }
@@ -94,25 +98,54 @@ class CaptureService : Service() {
         show("Đang nghe…")
         thread {
             val rec = Recognizer(model, 16000f)
-            val buf = ShortArray(3200)
+            val buf = ShortArray(1600) // 0,1 giây
+            val chunk = if (ja) 8 else 6
+            var done = 0 // số từ đã đọc của câu đang nói
+            var last = ""
+            var lastTime = 0L
             record.startRecording()
             while (running) {
                 val n = record.read(buf, 0, buf.size)
-                if (n > 0 && rec.acceptWaveForm(buf, n)) {
-                    val text = JSONObject(rec.result).optString("text")
-                    if (text.isNotBlank()) translate(text)
+                if (n <= 0) continue
+                if (rec.acceptWaveForm(buf, n)) {
+                    val w = words(rec.result, "text")
+                    if (w.size > done) {
+                        seq++
+                        val rest = join(w.drop(done))
+                        translate(rest, true, seq)
+                    }
+                    done = 0; last = ""
+                } else {
+                    val w = words(rec.partialResult, "partial")
+                    val stable = w.size - 2 // hai từ cuối còn hay đổi
+                    if (stable - done >= chunk) {
+                        seq++
+                        translate(join(w.subList(done, stable)), true, seq)
+                        done = stable
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    val tail = join(w.takeLast(14))
+                    if (tail.isNotBlank() && tail != last && now - lastTime > 500) {
+                        last = tail; lastTime = now
+                        translate(tail, false, ++seq)
+                    }
                 }
             }
             record.stop(); record.release(); rec.close(); model.close()
         }
     }
 
-    private fun translate(text: String) {
+    private fun words(json: String, key: String) =
+        JSONObject(json).optString(key).split(" ").filter { it.isNotBlank() }
+
+    private fun join(w: List<String>) = w.joinToString(if (ja) "" else " ")
+
+    private fun translate(text: String, say: Boolean, id: Int) {
         translator.translate(text).addOnSuccessListener { vi ->
             if (!running) return@addOnSuccessListener
-            show(vi)
-            if (speak) {
-                // Bị dồn quá 2 câu thì bỏ câu cũ
+            if (id == seq) show(vi)
+            if (say && speak) {
+                // Bị dồn quá 2 cụm thì bỏ cụm cũ để theo kịp video
                 val mode = if (pending >= 2) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 if (mode == TextToSpeech.QUEUE_FLUSH) pending = 0
                 pending++
@@ -127,7 +160,7 @@ class CaptureService : Service() {
             if (status != TextToSpeech.SUCCESS) { toast("Không mở được công cụ giọng đọc"); return@TextToSpeech }
             val lang = tts?.setLanguage(Locale("vi", "VN")) ?: -2
             if (lang < 0) toast("Máy chưa có giọng tiếng Việt, hãy tải trong Cài đặt")
-            tts?.setSpeechRate(1.3f)
+            tts?.setSpeechRate(1.5f)
             tts?.setAudioAttributes(attrs)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
@@ -180,7 +213,7 @@ class CaptureService : Service() {
         running = false
         projection?.stop()
         tts?.shutdown()
-        translator.close()
+        if (::translator.isInitialized) translator.close()
         overlay?.let { getSystemService(WindowManager::class.java).removeView(it) }
         overlay = null
         super.onDestroy()

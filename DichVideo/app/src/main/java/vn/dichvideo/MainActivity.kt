@@ -19,6 +19,7 @@ class MainActivity : Activity() {
         })
         check("Phụ đề", CaptureService.showSub) { CaptureService.showSub = it }
         check("Giọng đọc", CaptureService.speak) { CaptureService.speak = it }
+        check("Video tiếng Nhật (bỏ tích = tiếng Anh)", CaptureService.japanese) { CaptureService.japanese = it }
         button("Bắt đầu") { start() }
         button("Dừng") { stopService(Intent(this, CaptureService::class.java)) }
         button("Cập nhật") {

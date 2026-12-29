@@ -1,4 +1,19 @@
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+// Tự tải mô hình tiếng Nhật khi build
+val jaDir = file("src/main/assets/model-ja")
+if (!file("$jaDir/am").exists()) {
+    val z = file("ja.zip")
+    uri("https://alphacephei.com/vosk/models/vosk-model-small-ja-0.22.zip").toURL()
+        .openStream().use { i -> z.outputStream().use { o -> i.copyTo(o) } }
+    copy {
+        from(zipTree(z)) {
+            eachFile { relativePath = RelativePath(true, *relativePath.segments.drop(1).toTypedArray()) }
+            includeEmptyDirs = false
+        }
+        into(jaDir)
+    }
+    z.delete()
+}
 android {
     namespace = "vn.dichvideo"
     compileSdk = 34
