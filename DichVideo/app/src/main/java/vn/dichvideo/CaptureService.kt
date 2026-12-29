@@ -19,6 +19,16 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.StorageService
 import java.util.Locale
+import android.util.Base64
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import org.json.JSONArray
 import kotlin.concurrent.thread
 
 class CaptureService : Service() {
@@ -26,6 +36,9 @@ class CaptureService : Service() {
         @Volatile var showSub = true
         @Volatile var speak = true
         @Volatile var japanese = false
+        @Volatile var useAi = false
+        @Volatile var apiKey = ""
+        @Volatile var voiceVolume = 1f
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -38,6 +51,10 @@ class CaptureService : Service() {
     private var lastId = 0
     private lateinit var translator: Translator
     private var ja = false
+    private val net = Executors.newSingleThreadExecutor()
+    private val waiting = AtomicInteger()
+    @Volatile private var aiPausedUntil = 0L
+    private fun aiOn() = useAi && apiKey.isNotBlank() && SystemClock.elapsedRealtime() >= aiPausedUntil
     @Volatile private var seq = 0
     private val attrs = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
@@ -104,18 +121,36 @@ class CaptureService : Service() {
             var last = ""
             var lastTime = 0L
             record.startRecording()
+            val seg = ByteArrayOutputStream()
+            var peak = 0
             while (running) {
                 val n = record.read(buf, 0, buf.size)
                 if (n <= 0) continue
+                val ai = aiOn()
+                if (ai) {
+                    var level = 0
+                    for (i in 0 until n) {
+                        val v = buf[i].toInt()
+                        seg.write(v and 255); seg.write(v shr 8 and 255)
+                        level = maxOf(level, abs(v))
+                    }
+                    peak = maxOf(peak, level)
+                    val sec = seg.size() / 32000f
+                    // Cắt ở chỗ ngừng nói, mỗi đoạn 5–7 giây
+                    if (sec >= 7 || (sec >= 5 && level < 700)) {
+                        if (peak >= 700 && waiting.get() < 2) send(seg.toByteArray()) // bỏ đoạn im lặng
+                        seg.reset(); peak = 0
+                    }
+                } else { seg.reset(); peak = 0 }
                 if (rec.acceptWaveForm(buf, n)) {
                     val w = words(rec.result, "text")
-                    if (w.size > done) {
+                    if (!ai && w.size > done) {
                         seq++
                         val rest = join(w.drop(done))
                         translate(rest, true, seq)
                     }
                     done = 0; last = ""
-                } else {
+                } else if (!ai) {
                     val w = words(rec.partialResult, "partial")
                     val stable = w.size - 2 // hai từ cuối còn hay đổi
                     if (stable - done >= chunk) {
@@ -144,15 +179,58 @@ class CaptureService : Service() {
         translator.translate(text).addOnSuccessListener { vi ->
             if (!running) return@addOnSuccessListener
             if (id == seq) show(vi)
-            if (say && speak) {
-                // Bị dồn quá 2 cụm thì bỏ cụm cũ để theo kịp video
-                val mode = if (pending >= 2) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                if (mode == TextToSpeech.QUEUE_FLUSH) pending = 0
-                pending++
-                getSystemService(AudioManager::class.java).requestAudioFocus(focus)
-                tts?.speak(vi, mode, null, "${++lastId}")
-            }
+            if (say) say(vi)
         }
+    }
+
+    private fun say(vi: String) {
+        if (!speak) return
+        // Bị dồn quá 2 cụm thì bỏ cụm cũ để theo kịp video
+        val mode = if (pending >= 2) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        if (mode == TextToSpeech.QUEUE_FLUSH) pending = 0
+        pending++
+        getSystemService(AudioManager::class.java).requestAudioFocus(focus)
+        val opts = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, voiceVolume) }
+        tts?.speak(vi, mode, opts, "${++lastId}")
+    }
+
+    private fun send(pcm: ByteArray) {
+        waiting.incrementAndGet()
+        net.execute {
+            try {
+                val vi = askGemini(pcm)
+                if (vi.isNotBlank()) ui.post { if (running) { show(vi); say(vi) } }
+            } catch (e: Exception) {
+                aiPausedUntil = SystemClock.elapsedRealtime() + 60000
+                toast("AI lỗi (${e.message}), tạm dùng dịch thường 1 phút")
+            } finally { waiting.decrementAndGet() }
+        }
+    }
+
+    private fun askGemini(pcm: ByteArray): String {
+        val wav = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVEfmt ".toByteArray())
+            .putInt(16).putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
+            .put("data".toByteArray()).putInt(pcm.size).put(pcm).array()
+        val lang = if (ja) "tiếng Nhật" else "tiếng Anh"
+        val prompt = "Nghe đoạn $lang (có thể là tiếng địa phương hoặc tiếng lóng) và dịch sang tiếng Việt tự nhiên. " +
+            "Chỉ trả về bản dịch. Nếu không có lời nói thì không trả về gì."
+        val parts = JSONArray()
+            .put(JSONObject().put("text", prompt))
+            .put(JSONObject().put("inline_data", JSONObject().put("mime_type", "audio/wav")
+                .put("data", Base64.encodeToString(wav, Base64.NO_WRAP))))
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+        val con = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+            .openConnection() as HttpURLConnection
+        con.connectTimeout = 8000; con.readTimeout = 15000; con.doOutput = true
+        con.setRequestProperty("Content-Type", "application/json")
+        con.setRequestProperty("x-goog-api-key", apiKey)
+        con.outputStream.use { it.write(body.toString().toByteArray()) }
+        if (con.responseCode != 200) throw Exception("mã ${con.responseCode}")
+        val res = JSONObject(con.inputStream.bufferedReader().readText())
+        val out = res.optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts") ?: return ""
+        return (0 until out.length()).joinToString("") { out.getJSONObject(it).optString("text") }.trim()
     }
 
     private fun setupTts() {
@@ -211,6 +289,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         running = false
+        net.shutdownNow()
         projection?.stop()
         tts?.shutdown()
         if (::translator.isInitialized) translator.close()
