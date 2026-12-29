@@ -40,7 +40,7 @@ class CaptureService : Service() {
             .setSourceLanguage(TranslateLanguage.ENGLISH)
             .setTargetLanguage(TranslateLanguage.VIETNAMESE).build())
     private val attrs = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
         .setAudioAttributes(attrs).build()
@@ -124,17 +124,22 @@ class CaptureService : Service() {
 
     private fun setupTts() {
         tts = TextToSpeech(this) { status ->
-            if (status != TextToSpeech.SUCCESS) return@TextToSpeech
-            tts?.language = Locale("vi", "VN")
+            if (status != TextToSpeech.SUCCESS) { toast("Không mở được công cụ giọng đọc"); return@TextToSpeech }
+            val lang = tts?.setLanguage(Locale("vi", "VN")) ?: -2
+            if (lang < 0) toast("Máy chưa có giọng tiếng Việt, hãy tải trong Cài đặt")
             tts?.setSpeechRate(1.3f)
             tts?.setAudioAttributes(attrs)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
                 override fun onDone(id: String?) { done() }
                 @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) { done() }
+                override fun onError(id: String?) { toast("Lỗi khi đọc giọng Việt"); done() }
             })
         }
+    }
+
+    private fun toast(s: String) {
+        ui.post { android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show() }
     }
 
     private fun done() {

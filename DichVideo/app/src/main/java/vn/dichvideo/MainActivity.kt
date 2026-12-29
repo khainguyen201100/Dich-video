@@ -21,6 +21,9 @@ class MainActivity : Activity() {
         check("Giọng đọc", CaptureService.speak) { CaptureService.speak = it }
         button("Bắt đầu") { start() }
         button("Dừng") { stopService(Intent(this, CaptureService::class.java)) }
+        button("Cập nhật") {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/khainguyen201100/Dich-video/releases/latest/download/app-debug.apk")))
+        }
         setContentView(box)
         requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
     }
